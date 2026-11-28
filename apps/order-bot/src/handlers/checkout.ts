@@ -89,6 +89,7 @@ import {
   ownsTransactionMessageAt,
 } from "@app/db";
 import { createTransaction } from "@app/core/payments/tokopay";
+import { estimateQrisFee } from "@app/core/payments/tokopayCharge";
 import { qrisCaptionAmounts } from "../util/qrisCaption";
 import { createTransaction as createPaydisiniTransaction } from "@app/core/payments/paydisini";
 import { createInvoice as createNowpaymentsInvoice } from "@app/core/payments/nowpayments";
@@ -1128,7 +1129,7 @@ export async function showOrderConfirmation(
   const prices = ctxPriceFormatter(ctx, rate);
   await smartEdit(
     ctx,
-    priceChangedLine(ctx, r, prices, opts) + confirmOrderText(ctx, r, quantity, closingLineFor(ctx, r, rails), prices),
+    priceChangedLine(ctx, r, prices, opts) + confirmOrderText(ctx, r, quantity, closingLineFor(ctx, r, rails, prices), prices),
     ckb.orderConfirmKb(
       productId,
       quantity,
@@ -1156,8 +1157,16 @@ export async function showOrderConfirmation(
  * summary with no payment button and no explanation — so the slot that exists
  * to say what happens next says exactly that instead (M11).
  */
-function closingLineFor(ctx: MyContext, r: ConfirmRender, rails: OfferableRails): string {
+function closingLineFor(ctx: MyContext, r: ConfirmRender, rails: OfferableRails, prices: UserPriceFormatter): string {
   if (!r.fullyCovered && !rails.any) return t(ctx, "checkout.no_method_for_total");
+  // QRIS adds TokoPay's own admin fee on top of the total, so say so BEFORE the
+  // QR appears: the figure here is an estimate for display only; the QR caption
+  // shows TokoPay's exact amount and is what payment is matched against.
+  if (rails.tokopay && !r.fullyCovered && r.subtotal.greaterThan(0)) {
+    const fee = estimateQrisFee(r.subtotal);
+    const note = t(ctx, "checkout.qris_fee_estimate", { fee: prices.price(fee), total: prices.price(r.subtotal.plus(fee)) });
+    return `${note}\n\n${r.closingLine}`;
+  }
   return r.closingLine;
 }
 
@@ -1212,7 +1221,8 @@ export async function renderOrderConfirmation(
     ctx.session.scratch.checkoutIntentId = randomUUID();
   }
   const rails = await offerableRails(r.subtotal, rate);
-  const body = confirmOrderText(ctx, r, quantity, closingLineFor(ctx, r, rails), ctxPriceFormatter(ctx, rate));
+  const prices = ctxPriceFormatter(ctx, rate);
+  const body = confirmOrderText(ctx, r, quantity, closingLineFor(ctx, r, rails, prices), prices);
   const notice = opts?.notice;
   // On a photo anchor the whole screen is a caption (MAX_CAPTION_LEN). The
   // summary itself never gives way; the notice shrinks to its short form, and
@@ -1284,7 +1294,7 @@ export async function showUsdtMethods(
   const prices = ctxPriceFormatter(ctx, rate);
   await smartEdit(
     ctx,
-    priceChangedLine(ctx, r, prices, opts) + confirmOrderText(ctx, r, quantity, closingLineFor(ctx, r, rails), prices),
+    priceChangedLine(ctx, r, prices, opts) + confirmOrderText(ctx, r, quantity, closingLineFor(ctx, r, rails, prices), prices),
     ckb.usdtMethodsKb(productId, quantity, lang, rails.binance, rails.bybit, rails.nowpayments, rails.bybitBsc, r.nonce),
   );
 }

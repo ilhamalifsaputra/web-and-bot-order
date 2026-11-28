@@ -2529,6 +2529,13 @@ export async function viewOrder(ctx: MyContext, orderId: number): Promise<void> 
         total: orderAmount(order, 4, lang),
         countdown,
       });
+      // A TokoPay QR asks for the order total PLUS TokoPay's admin fee. Once the
+      // QR exists the exact figure is stored on the order, so show it here too —
+      // otherwise "Nominal" reads as the amount to pay and the buyer is short
+      // by the fee if they pay it outside the dynamic QR.
+      if (order.paymentMethod === PaymentMethod.TOKOPAY && order.gatewayChargeAmount != null) {
+        text += "\n\n" + t(ctx, "order.pending_qris_charge", { charge: formatIdrFor(order.gatewayChargeAmount, lang) });
+      }
     }
   } else if (
     order.paymentMethod === PaymentMethod.BYBIT_BSC &&

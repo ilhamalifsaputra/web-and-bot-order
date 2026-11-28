@@ -4,11 +4,13 @@
  * and the client can treat every gateway identically. Never logs or returns a
  * credential value — only a human-readable outcome string.
  *
- * TokoPay/PayDisini/NOWPayments have no dedicated "ping" endpoint (see the
+ * TokoPay is tested against its authenticated account-info endpoint
+ * (`/v1/merchant/balance`), so it gets a reliable ok/fail signal.
+ * PayDisini/NOWPayments have no dedicated "ping" endpoint (see the
  * `⚠ ASSUMPTION` notes in packages/core/src/payments/*.ts — their exact
  * request/response shapes are documented as unverified guesses, not confirmed
  * against a live dashboard). Rather than pretend a confident pass/fail is
- * possible for those three, `classifyCheckError` below surfaces the gateway's
+ * possible for those two, `classifyCheckError` below surfaces the gateway's
  * own raw response text so an admin can judge it themselves, and only reports
  * a hard failure when the HTTP call itself didn't succeed. Bybit, Binance
  * Internal, and Telegram use real, well-documented signed endpoints — those
@@ -28,7 +30,7 @@ import {
   getXenditCreds,
 } from "@app/db";
 import { checkXenditConnection } from "@app/core/payments/xendit";
-import { checkTransaction as tokopayCheckTransaction } from "@app/core/payments/tokopay";
+import { checkMerchantBalance as tokopayCheckMerchantBalance } from "@app/core/payments/tokopay";
 import { checkTransaction as paydisiniCheckTransaction } from "@app/core/payments/paydisini";
 import { getPaymentStatus as nowpaymentsGetStatus } from "@app/core/payments/nowpayments";
 import { getPriceList } from "@app/core/suppliers/digiflazz";
@@ -60,6 +62,10 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+// A gateway rejection whose text says the credentials (or the caller's IP)
+// were refused — never a "connection works" outcome, whatever else it says.
+const AUTH_REJECTION = /unauthori[sz]ed|forbidden|whitelist|invalid (api ?)?key|invalid (merchant|signature|secret)|signature (tidak valid|invalid)/i;
+
 /** Shared by TokoPay/PayDisini: distinguishes a transport-level failure (bad
  * merchant/secret typically manifests as a same-shaped rejection as "not
  * found" for these two gateways — see the file header) from the gateway
@@ -74,6 +80,12 @@ function classifyCheckError(err: unknown, gatewayLabel: string): ConnectionTestR
     };
   }
   const rejectedMatch = message.match(/rejected: (.+)$/);
+  if (rejectedMatch?.[1] && AUTH_REJECTION.test(rejectedMatch[1])) {
+    return {
+      ok: false,
+      detail: `${gatewayLabel} refused the credentials: "${rejectedMatch[1]}". Check the saved keys and any IP whitelist in the ${gatewayLabel} dashboard.`,
+    };
+  }
   if (rejectedMatch) {
     return {
       ok: true,
@@ -83,12 +95,33 @@ function classifyCheckError(err: unknown, gatewayLabel: string): ConnectionTestR
   return { ok: false, detail: `${gatewayLabel} test failed: ${message}` };
 }
 
+/** TokoPay's account-info endpoint (`/v1/merchant/balance`) is a real
+ * authenticated read, so — unlike the old order-lookup probe, which treated
+ * ANY gateway rejection (including "Unauthorized") as a pass and also hit the
+ * order-creating `/v1/order` endpoint — this gives a reliable pass/fail and
+ * creates nothing on TokoPay's side. "Unauthorized" from TokoPay means the
+ * merchant ID, the secret, or this server's IP (dashboard IP whitelist) was
+ * refused. */
 export async function testTokopay(): Promise<ConnectionTestResult> {
   const creds = await getTokopayCreds(prisma);
   if (!creds) return { ok: false, detail: "TokoPay merchant ID and secret are not both set." };
   try {
-    await tokopayCheckTransaction(creds, { refId: SENTINEL_REF, amountIdr: 1000 });
-    return { ok: true, detail: "TokoPay responded to a status lookup — merchant ID and secret are accepted." };
+    const result = await tokopayCheckMerchantBalance(creds);
+    if (result.ok) {
+      return {
+        ok: true,
+        detail: result.storeName
+          ? `Connected — TokoPay accepted the merchant ID and secret (store "${result.storeName}").`
+          : "Connected — TokoPay accepted the merchant ID and secret.",
+      };
+    }
+    if (result.reason === "unauthorized") {
+      return {
+        ok: false,
+        detail: `TokoPay refused the request ("${result.message}"). Check three things in the TokoPay dashboard: the Merchant ID, the Secret Key (Pengaturan → Secret Key), and that this server's public IP is listed under Pengaturan → Whitelist IP.`,
+      };
+    }
+    return { ok: false, detail: `TokoPay rejected the request: "${result.message}".` };
   } catch (err) {
     return classifyCheckError(err, "TokoPay");
   }

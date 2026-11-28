@@ -1129,7 +1129,7 @@ export async function showOrderConfirmation(
   const prices = ctxPriceFormatter(ctx, rate);
   await smartEdit(
     ctx,
-    priceChangedLine(ctx, r, prices, opts) + confirmOrderText(ctx, r, quantity, closingLineFor(ctx, r, rails, prices), prices),
+    priceChangedLine(ctx, r, prices, opts) + confirmOrderText(ctx, r, quantity, closingLineFor(ctx, r, rails), prices, qrisFeeFor(r, rails)),
     ckb.orderConfirmKb(
       productId,
       quantity,
@@ -1157,17 +1157,20 @@ export async function showOrderConfirmation(
  * summary with no payment button and no explanation — so the slot that exists
  * to say what happens next says exactly that instead (M11).
  */
-function closingLineFor(ctx: MyContext, r: ConfirmRender, rails: OfferableRails, prices: UserPriceFormatter): string {
+function closingLineFor(ctx: MyContext, r: ConfirmRender, rails: OfferableRails): string {
   if (!r.fullyCovered && !rails.any) return t(ctx, "checkout.no_method_for_total");
-  // QRIS adds TokoPay's own admin fee on top of the total, so say so BEFORE the
-  // QR appears: the figure here is an estimate for display only; the QR caption
-  // shows TokoPay's exact amount and is what payment is matched against.
-  if (rails.tokopay && !r.fullyCovered && r.subtotal.greaterThan(0)) {
-    const fee = estimateQrisFee(r.subtotal);
-    const note = t(ctx, "checkout.qris_fee_estimate", { fee: prices.price(fee), total: prices.price(r.subtotal.plus(fee)) });
-    return `${note}\n\n${r.closingLine}`;
-  }
   return r.closingLine;
+}
+
+/**
+ * TokoPay adds its own admin fee on top of the order total, so when QRIS is
+ * offered the confirmation shows an ESTIMATED fee and grand total before the QR
+ * exists. Display only: the QR caption shows TokoPay's exact amount and is what
+ * payment is matched against. Null when no QRIS line should be shown.
+ */
+function qrisFeeFor(r: ConfirmRender, rails: OfferableRails): Decimal | null {
+  if (!rails.tokopay || r.fullyCovered || !r.subtotal.greaterThan(0)) return null;
+  return estimateQrisFee(r.subtotal);
 }
 
 /**
@@ -1181,18 +1184,26 @@ function confirmOrderText(
   quantity: number,
   closingLine: string,
   prices: UserPriceFormatter,
+  qrisFee: Decimal | null = null,
 ): string {
-  return (
-    t(ctx, "checkout.confirm_order", {
-      product: esc(r.productName),
-      qty: quantity,
-      unit_price: r.unitPriceText,
-      voucher_line: r.voucherLine,
-      wallet_line: r.walletLine,
-      total: prices.price(r.subtotal),
-      closing_line: closingLine,
-    }) + prices.rateNotice(ctx.session.lang)
-  );
+  const common = {
+    product: esc(r.productName),
+    qty: quantity,
+    voucher_line: r.voucherLine,
+    wallet_line: r.walletLine,
+    total: prices.price(r.subtotal),
+    closing_line: closingLine,
+  };
+  const body =
+    qrisFee === null
+      ? t(ctx, "checkout.confirm_order", { ...common, unit_price: r.unitPriceText })
+      : t(ctx, "checkout.confirm_order_qris", {
+          ...common,
+          unit_price: quantity > 1 ? `${r.unitPriceText} × ${quantity}` : r.unitPriceText,
+          fee: prices.price(qrisFee),
+          grand_total: prices.price(r.subtotal.plus(qrisFee)),
+        });
+  return body + prices.rateNotice(ctx.session.lang);
 }
 
 /**
@@ -1222,7 +1233,7 @@ export async function renderOrderConfirmation(
   }
   const rails = await offerableRails(r.subtotal, rate);
   const prices = ctxPriceFormatter(ctx, rate);
-  const body = confirmOrderText(ctx, r, quantity, closingLineFor(ctx, r, rails, prices), prices);
+  const body = confirmOrderText(ctx, r, quantity, closingLineFor(ctx, r, rails), prices, qrisFeeFor(r, rails));
   const notice = opts?.notice;
   // On a photo anchor the whole screen is a caption (MAX_CAPTION_LEN). The
   // summary itself never gives way; the notice shrinks to its short form, and
@@ -1294,7 +1305,7 @@ export async function showUsdtMethods(
   const prices = ctxPriceFormatter(ctx, rate);
   await smartEdit(
     ctx,
-    priceChangedLine(ctx, r, prices, opts) + confirmOrderText(ctx, r, quantity, closingLineFor(ctx, r, rails, prices), prices),
+    priceChangedLine(ctx, r, prices, opts) + confirmOrderText(ctx, r, quantity, closingLineFor(ctx, r, rails), prices),
     ckb.usdtMethodsKb(productId, quantity, lang, rails.binance, rails.bybit, rails.nowpayments, rails.bybitBsc, r.nonce),
   );
 }

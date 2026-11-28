@@ -5489,7 +5489,7 @@ describe("Refresh Status button (§7)", () => {
     expect(order!.paymentMethod).toBe(PaymentMethod.TOKOPAY);
 
     // Gateway-mock pattern from tokopay-reconcile.test.ts: stub global fetch so
-    // tokopayReconcile.pollOnce's checkTransaction() call reports unpaid.
+    // tokopayReconcile.reconcileOneOrder's checkTransaction() call reports unpaid.
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ status: "success", data: { status: "Unpaid" } }) }),

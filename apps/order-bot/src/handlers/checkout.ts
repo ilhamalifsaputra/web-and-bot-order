@@ -92,7 +92,8 @@ import { createTransaction } from "@app/core/payments/tokopay";
 import { qrisCaptionAmounts } from "../util/qrisCaption";
 import { createTransaction as createPaydisiniTransaction } from "@app/core/payments/paydisini";
 import { createInvoice as createNowpaymentsInvoice } from "@app/core/payments/nowpayments";
-import { pollOnce as tokopayPoll } from "../payments/tokopayReconcile";
+import { reconcileOneOrder as tokopayReconcileOne } from "../payments/tokopayReconcile";
+import { alertAdminsOfGatewayFailure, recordGatewayCreateFailure, recordGatewayCreateSuccess } from "../payments/gatewayFailureAlert";
 import { pollOnce as paydisiniPoll } from "../payments/paydisiniReconcile";
 import { pollOnce as internalPoll, triggerImmediatePoll as internalImmediatePoll } from "../payments/binanceInternal";
 import { pollOnce as bybitPoll, triggerImmediatePoll as bybitImmediatePoll } from "../payments/bybitDeposit";
@@ -2068,6 +2069,7 @@ export async function buyNowTokopay(ctx: MyContext, productId: number, quantity:
     // shell exactly as for a failed transaction creation.
     const result = await commitTokopayGateway(prisma, { order, sentinel: claimSentinel, gateway });
     chargeAmount = result.charge;
+    recordGatewayCreateSuccess("tokopay");
     if (!result.committed) {
       logger.warn(`Created a TokoPay transaction for order ${order.orderCode} but couldn't cache it — the order's payment reference changed elsewhere during the external call.`);
     }
@@ -2092,8 +2094,8 @@ export async function buyNowTokopay(ctx: MyContext, productId: number, quantity:
     if (err instanceof TokopayChargeUnavailableError) {
       logger.error({ err }, `TokoPay created a transaction for order ${order.orderCode} but reported no usable total to pay, so no QR code was sent and the order shell is being cancelled — a payment could not have been verified against it`);
     } else {
-      logger.error({ err }, `Failed to create a TokoPay transaction for order ${order.orderCode} — cancelling the order shell so it doesn't sit as an orphaned pending payment`);
-    }
+      logger.error({ err }, `Failed to create a TokoPay transaction for order ${order.orderCode} — cancelling the order shell so it doesn't sit as an orphaned pending payment`);    }
+    if (recordGatewayCreateFailure("tokopay")) await alertAdminsOfGatewayFailure(ctx.api, "TokoPay");
     // The order shell exists but has no payment instructions — cancel it
     // rather than leaving an orphan PENDING_PAYMENT slot (Checkout-3 fix,
     // security audit 2026-06-23).
@@ -2134,6 +2136,13 @@ export async function buyNowTokopay(ctx: MyContext, productId: number, quantity:
   const confirmMsgId = ctx.callbackQuery?.message?.message_id ?? ctx.session.menuMsgId;
   ctx.session.qrMsgId = undefined;
   const waitingKb = ckb.qrisWaitingKb(order.id, lang);
+  // When the QR picture can't be shown (no image link, or Telegram could not
+  // fetch it), the text bubble would say "scan the QR below" with nothing to
+  // scan. TokoPay's payment page shows the same QR, so give the buyer a button
+  // to it and say why.
+  const payUrl = gateway.payUrl && /^https?:\/\//i.test(gateway.payUrl) ? gateway.payUrl : null;
+  const textCaption = payUrl ? `${caption}\n\n${t(ctx, "checkout.qris_no_image_note")}` : caption;
+  const textKb = payUrl ? ckb.qrisWaitingKb(order.id, lang, payUrl) : waitingKb;
   let qrPhotoId: number | undefined;
   if (gateway.qrLink) {
     // Only the photo send falls back to the text bubble: once the photo is
@@ -2149,7 +2158,7 @@ export async function buyNowTokopay(ctx: MyContext, productId: number, quantity:
     } catch (err) {
       logger.error({ err }, `Failed to send the QRIS QR code photo for order ${order.orderCode} — falling back to a text-only instructions bubble`);
       // QR image failed — fall back to a text-only instructions bubble.
-      await smartEdit(ctx, caption, waitingKb);
+      await smartEdit(ctx, textCaption, textKb);
     }
     // The QR photo replaced the confirm bubble — delete it right after.
     if (qrPhotoId !== undefined && confirmMsgId && confirmMsgId !== qrPhotoId) {
@@ -2158,7 +2167,7 @@ export async function buyNowTokopay(ctx: MyContext, productId: number, quantity:
       } catch { /* already gone, too old, or the ownership read failed — leave it */ }
     }
   } else {
-    await smartEdit(ctx, caption, waitingKb);
+    await smartEdit(ctx, textCaption, textKb);
   }
   // Anchor whichever bubble (photo or text-fallback) became the wait screen, so
   // the reconcile poller's success-flip sweep can edit it once delivered.
@@ -3014,7 +3023,7 @@ export async function refreshPaymentStatus(
   void (async () => {
     switch (order.paymentMethod) {
       case PaymentMethod.TOKOPAY:
-        await tokopayPoll(ctx.api);
+        await tokopayReconcileOne(ctx.api, order.id);
         break;
       case PaymentMethod.PAYDISINI:
         await paydisiniPoll(ctx.api);

@@ -134,6 +134,22 @@ export function listPendingTokopayOrders(db: Db, now: Date, limit?: number) {
   });
 }
 
+/** One order, only if it is a still-payable PENDING_PAYMENT TokoPay order (the
+ *  same filter as `listPendingTokopayOrders`): what a buyer's "Refresh status"
+ *  tap re-checks, instead of a whole poll cycle over every order. */
+export function getPendingTokopayOrder(db: Db, orderId: number, now: Date) {
+  return db.order.findFirst({
+    where: {
+      id: orderId,
+      OR: [{ walletCreditState: null }, { walletCreditState: { not: "NEEDS_REVIEW" } }],
+      status: OrderStatus.PENDING_PAYMENT,
+      paymentMethod: PaymentMethod.TOKOPAY,
+      expiresAt: { gt: now },
+    },
+    include: { user: true },
+  });
+}
+
 export type TokopayDeliverResult =
   | { status: "delivered"; order: NonNullable<Awaited<ReturnType<typeof getOrder>>>; credentials: string[] }
   | { status: "processing"; order: NonNullable<Awaited<ReturnType<typeof getOrder>>> }

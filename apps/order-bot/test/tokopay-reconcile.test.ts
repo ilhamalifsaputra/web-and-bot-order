@@ -8,6 +8,7 @@ import {
   createWalletTopupOrder,
   finalizeOrderPayment,
   listPendingTokopayOrders,
+  listUnderpaidTokopayOrdersForRecovery,
   setOrderPaymentMessage,
   setSetting,
   bulkAddStock,
@@ -304,6 +305,36 @@ describe("reconcileOrder (TokoPay poller safety net)", () => {
 
     await expect(reconcileOrder(api, CREDS, pending!)).resolves.toBe("ok");
     expect(api.sendMessage).toHaveBeenCalledTimes(2); // no additional alert on the second cycle
+  });
+
+  it("recovers an order flagged UNDERPAID once TokoPay's status shows the full charge paid", async () => {
+    const created = await makeTokopayOrder();
+    const [pending] = await listPendingTokopayOrders(prisma, new Date());
+    stubStatus({ status: "Paid", trx_id: "TRX-GLITCH", total_bayar: pending!.totalAmount.minus(1).toString() });
+    const api = fakeApi();
+    await reconcileOrder(api, CREDS, pending!);
+    expect((await prisma.order.findUnique({ where: { id: created!.id } }))?.status).toBe(OrderStatus.UNDERPAID);
+
+    const [flagged] = await listUnderpaidTokopayOrdersForRecovery(prisma, new Date());
+    expect(flagged!.id).toBe(created!.id);
+    stubStatus({ status: "Paid", trx_id: "TRX-GLITCH", total_bayar: chargeOf(flagged!).toString() });
+    await expect(reconcileOrder(api, CREDS, flagged!)).resolves.toBe("ok");
+
+    const after = await prisma.order.findUnique({ where: { id: created!.id } });
+    expect(after?.status).not.toBe(OrderStatus.UNDERPAID);
+    expect(after?.paidAt).not.toBeNull();
+  });
+
+  it("keeps a genuinely short payment UNDERPAID when the status is re-checked", async () => {
+    const created = await makeTokopayOrder();
+    const [pending] = await listPendingTokopayOrders(prisma, new Date());
+    stubStatus({ status: "Paid", trx_id: "TRX-REALLY-SHORT", total_bayar: pending!.totalAmount.minus(1).toString() });
+    const api = fakeApi();
+    await reconcileOrder(api, CREDS, pending!);
+
+    const [flagged] = await listUnderpaidTokopayOrdersForRecovery(prisma, new Date());
+    await reconcileOrder(api, CREDS, flagged!); // the same short amount again
+    expect((await prisma.order.findUnique({ where: { id: created!.id } }))?.status).toBe(OrderStatus.UNDERPAID);
   });
 
   /** Deliver the one pending order with its bubble anchored at (555, 777), and

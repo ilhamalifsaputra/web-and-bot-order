@@ -21,12 +21,13 @@ import { expectedTokopayCharge, readTokopayCharge } from "@app/core/payments/tok
 import { OrderStatus, OrderKind, PaymentMethod, NotificationEvent, langCode } from "@app/core/enums";
 import { Decimal } from "@app/core/money";
 import { logger } from "@app/core/logger";
+import { config } from "@app/core/config";
 import { PaymentLogEvent } from "@app/core/payments/logEvents";
 import type { PrismaClient, Tx } from "../client";
 import type { Db } from "./_types";
 import { isUniqueViolation } from "./_types";
 import { getOrder, settlePaidOrder, commitGatewayResult } from "./orders";
-import { transitionOrderStatus } from "./orderStatus";
+import { transitionOrderStatus, tryTransitionOrderStatus } from "./orderStatus";
 import { enqueueNotification, enqueueAdminOverpaid } from "./notifications";
 import { getSetting, getDecryptedSetting } from "./settings";
 import { parseMinAmount, TOKOPAY_MIN_AMOUNT_KEY } from "./_minAmount";
@@ -132,6 +133,86 @@ export function listPendingTokopayOrders(db: Db, now: Date, limit?: number) {
     orderBy: { createdAt: "asc" },
     ...(limit != null ? { take: limit } : {}),
   });
+}
+
+/** How long after it was created (a payment window is minutes, so this is
+ *  close to "after being flagged") an UNDERPAID TokoPay product order is still
+ *  re-checked for recovery. Short on purpose: a glitch that flagged a correctly
+ *  paid order shows up within minutes; a genuinely short payment stays
+ *  UNDERPAID for the admin / the refund sweep. */
+export const UNDERPAID_RECOVERY_WINDOW_MS = 2 * 60 * 60 * 1000;
+
+/** UNDERPAID TokoPay product orders young enough to be re-checked against the
+ *  gateway (see `reopenUnderpaidTokopayOrder`). Same row shape as
+ *  `listPendingTokopayOrders`, so the reconcile poller treats both alike. */
+export function listUnderpaidTokopayOrdersForRecovery(db: Db, now: Date, limit?: number) {
+  return db.order.findMany({
+    where: {
+      status: OrderStatus.UNDERPAID,
+      paymentMethod: PaymentMethod.TOKOPAY,
+      currency: "IDR",
+      kind: { not: OrderKind.WALLET_TOPUP },
+      paidAt: null,
+      createdAt: { gt: new Date(now.getTime() - UNDERPAID_RECOVERY_WINDOW_MS) },
+    },
+    include: { user: true },
+    orderBy: { createdAt: "desc" },
+    ...(limit != null ? { take: limit } : {}),
+  });
+}
+
+/**
+ * Put an UNDERPAID TokoPay product order back to PENDING_PAYMENT because
+ * TokoPay's live status now shows its full charge paid (`paidAmount` at or above
+ * `expectedTokopayCharge`), so the normal delivery path can settle it. Returns
+ * false, changing nothing, unless every condition holds: still UNDERPAID, a
+ * TokoPay rupiah PRODUCT order (a wallet top-up has its own late-settle path),
+ * never marked paid, and the amount really covers the stored charge. The payment
+ * window is restarted so the expiry sweep cannot cancel the order between this
+ * call and its delivery, and the stale underpaid evidence row is removed
+ * (`qris_underpaid_tx` is unique per order, so a later genuine shortfall must be
+ * able to record a new one).
+ */
+export async function reopenUnderpaidTokopayOrder(
+  db: PrismaClient,
+  args: { orderId: number; paidAmount: Decimal.Value },
+): Promise<boolean> {
+  let paid: Decimal;
+  try { paid = new Decimal(args.paidAmount); } catch { return false; }
+  if (!paid.isFinite()) return false;
+  return db.$transaction(async (tx: Tx) => {
+    await tx.$queryRaw`SELECT id FROM orders WHERE id = ${args.orderId} FOR NO KEY UPDATE`;
+    const order = await tx.order.findUnique({
+      where: { id: args.orderId },
+      select: { status: true, paymentMethod: true, currency: true, kind: true, paidAt: true, totalAmount: true, gatewayChargeAmount: true, adminNote: true },
+    });
+    if (
+      !order ||
+      order.status !== OrderStatus.UNDERPAID ||
+      order.paymentMethod !== PaymentMethod.TOKOPAY ||
+      order.currency !== "IDR" ||
+      order.kind === OrderKind.WALLET_TOPUP ||
+      order.paidAt
+    ) return false;
+    if (paid.lessThan(expectedTokopayCharge(order))) return false;
+    const applied = await tryTransitionOrderStatus(tx, {
+      orderId: args.orderId,
+      from: OrderStatus.UNDERPAID,
+      to: OrderStatus.PENDING_PAYMENT,
+      meta: "tokopay_underpaid_recovered",
+    });
+    if (!applied) return false;
+    await tx.order.update({
+      where: { id: args.orderId },
+      data: {
+        paymentState: "WAITING_PAYMENT",
+        expiresAt: new Date(Date.now() + config.PAYMENT_WINDOW_MINUTES * 60_000),
+        adminNote: `${order.adminNote ?? ""}\n[underpaid_recovered] TokoPay later reported ${paid.toString()} paid, which covers the expected charge; the order was reopened for delivery`.trim(),
+      },
+    });
+    await tx.qrisUnderpaidTx.deleteMany({ where: { orderId: args.orderId } });
+    return true;
+  }, { timeout: 15000 });
 }
 
 export type TokopayDeliverResult =

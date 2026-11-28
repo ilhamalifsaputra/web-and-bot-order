@@ -369,3 +369,39 @@ describe("createTransaction", () => {
     expect(init?.signal).toBeInstanceOf(AbortSignal);
   });
 });
+
+describe("checkTransaction uses the documented status endpoint", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("calls GET /v1/check-order with merchant_id, secret and ref_id only", async () => {
+    stubFetchJson({ status: "Success", data: { status: "Success", trx_id: "TP9", jumlah_bayar: 20025, nominal: 20000 } });
+    const r = await checkTransaction(FULL_CREDS, { refId: "ORD-CO" });
+    expect(r.paid).toBe(true);
+    expect(r.amount.toFixed(0)).toBe("20025");
+    const url = new URL(String((fetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0][0]));
+    expect(url.pathname).toBe("/v1/check-order");
+    expect([...url.searchParams.keys()].sort()).toEqual(["merchant_id", "ref_id", "secret"]);
+    expect(url.searchParams.get("ref_id")).toBe("ORD-CO");
+  });
+
+  it("reads 'Proses Callback' as not yet paid (TokoPay's documented success states are Success and Completed)", async () => {
+    stubFetchJson({ data: { status: "Proses Callback", trx_id: "TP9", jumlah_bayar: 20025 } });
+    expect((await checkTransaction(FULL_CREDS, { refId: "ORD-PC" })).paid).toBe(false);
+  });
+
+  it("rejects a response with no data object and quotes the gateway's own message", async () => {
+    stubFetchJson({ status: false, message: "Unauthorized" });
+    await expect(checkTransaction(FULL_CREDS, { refId: "ORD-NA" })).rejects.toThrow("TokoPay status rejected: Unauthorized");
+  });
+});
+
+describe("verifyCallback amount", () => {
+  it("reads the buyer-paid amount from the nested data.total_dibayar the callback actually sends", () => {
+    const refId = "ORD-NEST";
+    const cb = verifyCallback(
+      { reff_id: refId, signature: makeSignature(refId), status: "Success", data: { total_dibayar: 20025, total_diterima: 20000 } },
+      CREDS,
+    );
+    expect(cb?.amount.toFixed(0)).toBe("20025");
+  });
+});

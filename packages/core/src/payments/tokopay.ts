@@ -147,39 +147,48 @@ export interface TokopayStatus {
 
 /**
  * Poll the gateway for an order's current payment status (reconcile path — used
- * by the bot's TokoPay poller when the webhook hasn't arrived). Re-hits the
- * idempotent `/v1/order` endpoint with the same `ref_id`; a repeat call returns
- * the existing transaction's status rather than creating a new one.
+ * by the bot's TokoPay poller when the webhook hasn't arrived, and by the
+ * storefront webhook's live re-check).
  *
- * ⚠ ASSUMPTION (flagged, same as the rest of this client): the status field on
- *   the `/v1/order` response (`data.status`) follows TokoPay's public docs.
- *   Verify against the live dashboard before go-live.
+ * Uses TokoPay's documented status endpoint, `GET /v1/check-order`
+ * (docs.tokopay.id/order/cek-status-order): params `merchant_id`, `secret` and
+ * `ref_id`. It is read-only. It used to re-call the order-CREATING `/v1/order`
+ * with the same `ref_id`, which relies on TokoPay's duplicate-reference
+ * behaviour and sends `nominal`/`metode` for nothing.
+ *
+ * Response: `data.status` (`Unpaid`, `Success`, `Completed`, `Proses Callback`,
+ * `Failed`) and `data.jumlah_bayar`, which the docs define as the total the
+ * customer must pay, admin fee included. TokoPay documents no separate
+ * "amount actually paid" field here; QRIS is a dynamic QR whose amount the
+ * buyer's bank app enforces, so a paid transaction has paid `jumlah_bayar`.
+ *
+ * ⚠ The envelope around `data` is not documented, so a response is accepted
+ *   when it carries a `data` object and rejected when it does not (the
+ *   gateway's own `error_msg`/`message` is quoted).
  */
 export async function checkTransaction(
   creds: TokopayCreds,
-  args: { refId: string; amountIdr: Decimal.Value },
+  args: { refId: string; amountIdr?: Decimal.Value },
 ): Promise<TokopayStatus> {
   const params = new URLSearchParams({
-    merchant: creds.merchantId,
+    merchant_id: creds.merchantId,
     secret: creds.secret,
     ref_id: args.refId,
-    nominal: new Decimal(args.amountIdr).toFixed(0),
-    metode: creds.channel,
   });
   const body = (await fetchTokopayJson(
-    `${API_BASE}/v1/order?${params.toString()}`,
+    `${API_BASE}/v1/check-order?${params.toString()}`,
     "TokoPay status",
     HTTP_TIMEOUT_MS.gatewayRead, // reconcile poller — the next tick retries if this is slow
   )) as {
     status?: unknown;
-    data?: Record<string, unknown>;
+    message?: unknown;
+    data?: unknown;
     error_msg?: unknown;
   };
-  const ok = String(body.status ?? "").toLowerCase() === "success" || body.status === 200;
-  if (!ok || !body.data) {
-    throw new Error(`TokoPay status rejected: ${String(body.error_msg ?? body.status ?? "unknown")}`);
+  if (!body.data || typeof body.data !== "object" || Array.isArray(body.data)) {
+    throw new Error(`TokoPay status rejected: ${String(body.error_msg ?? body.message ?? body.status ?? "unknown")}`);
   }
-  const d = body.data;
+  const d = body.data as Record<string, unknown>;
   const statusStr = String(d.status ?? "").toLowerCase();
   const trxId = (typeof d.trx_id === "string" && d.trx_id) || (typeof d.reference === "string" && d.reference) || null;
   const paid = isProviderPaid(StatusProvider.TOKOPAY, statusStr);
@@ -193,7 +202,7 @@ export async function checkTransaction(
   // underpaid. A paid status without a fee-inclusive amount is reported as NOT
   // paid and `unverified` instead: nothing is delivered on it, it is parked for
   // manual review and the admins are alerted.
-  const amountRaw = d.total_bayar ?? d.jumlah_bayar ?? d.total_dibayar;
+  const amountRaw = d.jumlah_bayar ?? d.total_bayar ?? d.total_dibayar;
   let amount: Decimal | null = null;
   if (amountRaw !== undefined && amountRaw !== null && amountRaw !== "") {
     try {
@@ -264,7 +273,12 @@ export function verifyCallback(
     return null;
   }
 
-  const amountRaw = firstString(body.nominal, body.amount, body.total_bayar) ?? "0";
+  // TokoPay's callback nests the money under `data` (`total_dibayar` = what the
+  // buyer paid, `total_diterima` = what the merchant receives). This figure is
+  // only recorded for admins (delivery re-reads the live status), but reading
+  // the wrong field made an unmatched payment show up as Rp0.
+  const nested = body.data && typeof body.data === "object" && !Array.isArray(body.data) ? (body.data as Record<string, unknown>) : {};
+  const amountRaw = firstString(nested.total_dibayar, body.nominal, body.amount, body.total_bayar) ?? "0";
   let amount: Decimal;
   try {
     amount = new Decimal(amountRaw);

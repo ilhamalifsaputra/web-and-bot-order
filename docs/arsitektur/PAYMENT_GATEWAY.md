@@ -77,8 +77,23 @@ tidak bergantung pada serialisasi transaksi.
   field body callback yang tidak ditandatangani (Payment-1 fix, audit
   keamanan 2026-06-23). Body yang dipalsukan penyerang tidak bisa memalsukan
   respons live TokoPay yang sebenarnya.
-- **Cek status (reconcile):** `GET {API_BASE}/v1/order` dengan `ref_id` yang
-  sama — idempoten, dipakai poller fallback.
+- **Cek status (reconcile + re-confirm webhook):** `GET {API_BASE}/v1/check-order`
+  dengan `merchant_id`/`secret`/`ref_id` (endpoint status resmi, hanya baca;
+  docs.tokopay.id/order/cek-status-order). Status yang didokumentasikan:
+  `Unpaid`, `Success`, `Completed`, `Proses Callback`, `Failed`; hanya
+  `Success`/`Completed` yang berarti lunas. `jumlah_bayar` = total yang harus
+  dibayar pembeli (termasuk biaya admin); TokoPay tidak mendokumentasikan field
+  "jumlah yang benar-benar dibayar". Dulu pengecekan ini memanggil ulang
+  `/v1/order` (endpoint pembuat transaksi).
+- **Balasan webhook:** dokumentasi callback TokoPay meminta merchant membalas
+  JSON `{"status": true}`; selain itu TokoPay mencoba ulang (3 kali, jeda 2
+  menit). `/pay/tokopay/callback` membalas `{status: true, result: <hasil>}`
+  untuk setiap hasil yang sudah selesai atau diserahkan ke admin, dan
+  `{status: false, result}` hanya bila percobaan ulang masih bisa berhasil
+  ("not confirmed live", "status check failed"). Delivery idempoten (ledger
+  UNIQUE), jadi percobaan ulang aman.
+- **Field callback:** jumlah dibaca dari `data.total_dibayar` (bersarang),
+  bukan field top-level.
 - **PAID_STATES:** `paid`, `success`, `completed`, `settlement`, `lunas`,
   `berhasil` (case-insensitive). Daftarnya kini tinggal di
   `paymentStatus.ts` (lihat §Pemetaan status di atas) dan dipakai

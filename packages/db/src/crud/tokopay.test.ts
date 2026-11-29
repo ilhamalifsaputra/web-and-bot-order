@@ -35,6 +35,9 @@ import {
   claimGatewaySlot,
   commitTokopayGateway,
   TokopayChargeUnavailableError,
+  markOrderUnderpaid,
+  reopenUnderpaidTokopayOrder,
+  listUnderpaidTokopayOrdersForRecovery,
 } from "@app/db";
 import { OrderCurrency, StockActorType } from "@app/core/enums";
 import { config } from "@app/core/config";
@@ -1126,5 +1129,60 @@ describe("listPendingTokopayOrders — the query-level cap returns the oldest ro
 
     expect(result).toHaveLength(50);
     expect(result.map((o) => o.id)).toEqual(oldest50Ids);
+  });
+});
+
+describe("reopenUnderpaidTokopayOrder — recovering an order wrongly flagged UNDERPAID", () => {
+  async function underpaidOrder(total = "50000", charge = "50025", received = "50000") {
+    const order = await createPendingTokopayOrder(total);
+    await setGatewayCharge(order.id, charge);
+    expect(await markOrderUnderpaid(prisma, { orderId: order.id, gateway: "TokoPay", receivedAmount: received, expectedAmount: charge })).toBe(true);
+    return order;
+  }
+
+  it("reopens the order when the live amount covers the stored charge, and it then delivers normally", async () => {
+    const order = await underpaidOrder();
+
+    expect(await reopenUnderpaidTokopayOrder(prisma, { orderId: order.id, paidAmount: "50025" })).toBe(true);
+
+    const reopened = await prisma.order.findUniqueOrThrow({ where: { id: order.id } });
+    expect(reopened.status).toBe(OrderStatus.PENDING_PAYMENT);
+    expect(reopened.paymentState).toBe("WAITING_PAYMENT");
+    expect(reopened.expiresAt!.getTime()).toBeGreaterThan(Date.now());
+    expect(reopened.adminNote).toContain("[underpaid_recovered]");
+    expect(await prisma.qrisUnderpaidTx.findUnique({ where: { orderId: order.id } })).toBeNull();
+
+    const delivered = await deliverPaidTokopayOrder(prisma, { orderId: order.id, trxId: "TRX-RECOVER-1", amount: "50025" });
+    expect(delivered.status).toBe("delivered");
+  });
+
+  it("leaves a genuine shortfall UNDERPAID", async () => {
+    const order = await underpaidOrder();
+    expect(await reopenUnderpaidTokopayOrder(prisma, { orderId: order.id, paidAmount: "50000" })).toBe(false);
+    const row = await prisma.order.findUniqueOrThrow({ where: { id: order.id } });
+    expect(row.status).toBe(OrderStatus.UNDERPAID);
+    expect(await prisma.qrisUnderpaidTx.findUnique({ where: { orderId: order.id } })).not.toBeNull();
+  });
+
+  it("does nothing for an order that is not UNDERPAID", async () => {
+    const order = await createPendingTokopayOrder("50000");
+    await setGatewayCharge(order.id, "50025");
+    expect(await reopenUnderpaidTokopayOrder(prisma, { orderId: order.id, paidAmount: "50025" })).toBe(false);
+    expect((await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).status).toBe(OrderStatus.PENDING_PAYMENT);
+  });
+
+  it("can reopen only once — a second call is a no-op", async () => {
+    const order = await underpaidOrder();
+    expect(await reopenUnderpaidTokopayOrder(prisma, { orderId: order.id, paidAmount: "50025" })).toBe(true);
+    expect(await reopenUnderpaidTokopayOrder(prisma, { orderId: order.id, paidAmount: "50025" })).toBe(false);
+  });
+
+  it("lists recently flagged UNDERPAID TokoPay product orders for recovery, and not old ones", async () => {
+    const fresh = await underpaidOrder();
+    const old = await underpaidOrder();
+    await prisma.order.update({ where: { id: old.id }, data: { createdAt: new Date(Date.now() - 5 * 60 * 60 * 1000) } });
+    const ids = (await listUnderpaidTokopayOrdersForRecovery(prisma, new Date())).map((o) => o.id);
+    expect(ids).toContain(fresh.id);
+    expect(ids).not.toContain(old.id);
   });
 });

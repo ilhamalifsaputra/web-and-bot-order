@@ -248,6 +248,21 @@ describe("POST /pay/tokopay/callback", () => {
     expect(updated!.status).toBe("DELIVERED");
   });
 
+  it("recovers an order flagged UNDERPAID when a later callback's live status shows the full charge", async () => {
+    const order = await createPendingTokopayOrder("ORD-TPRECOVER", "50000");
+    await snapshotGatewayCharge(order); // TokoPay asked for 50025
+
+    mockCheckTransaction.mockResolvedValue(liveAgrees({ amount: "50000", trxId: "TRX-RECOVER-1" }));
+    const first = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload: signedPayload({ refId: order.orderCode, amount: "50000", trxId: "TRX-RECOVER-1" }) });
+    expect(first.json()).toEqual({ status: true, result: "amount mismatch" });
+    expect((await prisma.order.findUnique({ where: { id: order.id } }))!.status).toBe("UNDERPAID");
+
+    mockCheckTransaction.mockResolvedValue(liveAgrees({ amount: "50025", trxId: "TRX-RECOVER-1" }));
+    const second = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload: signedPayload({ refId: order.orderCode, amount: "50025", trxId: "TRX-RECOVER-1" }) });
+    expect(second.json()).toEqual({ status: true, result: "delivered" });
+    expect((await prisma.order.findUnique({ where: { id: order.id } }))!.status).toBe("DELIVERED");
+  });
+
   it("rejects a payment of the bare order total (no QRIS admin fee) as short-paid", async () => {
     const order = await createPendingTokopayOrder("ORD-TPNOFEE", "50000");
     await snapshotGatewayCharge(order); // TokoPay asked for 50025

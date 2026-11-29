@@ -60,6 +60,7 @@ import {
   findUnderpaidReceived,
   countUserPendingOrders,
   deliverPaidTokopayOrder,
+  reopenUnderpaidTokopayOrder,
   recordUnmatchedTokopayTx,
   getSetting,
   getTokopayCreds,
@@ -1388,6 +1389,14 @@ const checkoutRoutes: FastifyPluginAsync = async (app) => {
       return ack("amount mismatch");
     }
 
+    // An order flagged UNDERPAID earlier whose live status now shows the full
+    // charge paid: reopen it and settle it through the normal path below.
+    if (order.status === OrderStatus.UNDERPAID) {
+      if (!(await reopenUnderpaidTokopayOrder(prisma, { orderId: order.id, paidAmount: live.amount }))) {
+        return ack("underpaid unchanged");
+      }
+      logger.info(`Order ${order.orderCode} had been flagged underpaid, but TokoPay now reports ${live.amount.toString()} paid, which covers the expected ${expectedCharge.toString()} — the order was reopened and is being delivered`);
+    }
     try {
       const r = await deliverPaidTokopayOrder(prisma, {
         orderId: order.id,

@@ -35,7 +35,7 @@ import { buildSampleData, resetDb, type SampleData } from "../../../tests/helper
 import { telegramError } from "./helpers/ctx";
 import { acknowledgeCredentialsFile } from "./helpers/credentialsFile";
 import { FulfillmentMessageWorker } from "../../../packages/outbox-dispatcher/src/fulfillmentMessages";
-import { reconcileOrder, pollOnce, MAX_ORDERS_PER_CYCLE } from "../src/payments/tokopayReconcile";
+import { reconcileOrder, reconcileOneOrder, pollOnce, MAX_ORDERS_PER_CYCLE } from "../src/payments/tokopayReconcile";
 import { TOKOPAY_MERCHANT_KEY, TOKOPAY_SECRET_KEY } from "@app/core/payments/tokopay";
 
 let sample: SampleData;
@@ -798,6 +798,35 @@ describe("pollOnce (heartbeat + bounded cycle — Task 11)", () => {
 // test: every test here drives `Date.now()` from a frozen clock (no flakiness
 // under a slow suite) and ends on a clean cycle that clears the gate, so no
 // other test inherits a skipped cycle.
+describe("reconcileOneOrder (what a buyer's Refresh status tap runs)", () => {
+  it("checks only that buyer's order against the gateway, not every pending order", async () => {
+    await seedTokopayCreds();
+    const mine = await makeTokopayOrder();
+    await makeTokopayOrder();
+    await makeTokopayOrder();
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ status: "success", data: { status: "Unpaid" } }) });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await reconcileOneOrder(fakeApi(), mine!.id);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0]![0])).toContain(`ref_id=${mine!.orderCode}`);
+  });
+
+  it("does nothing for an order that is not a payable pending TokoPay order, and when the rail is off", async () => {
+    const order = await makeTokopayOrder();
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    await reconcileOneOrder(fakeApi(), order!.id); // no credentials seeded: rail off
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await seedTokopayCreds();
+    await reconcileOneOrder(fakeApi(), 999_999); // no such order
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
 describe("pollOnce rate-limit backoff (HTTP 429)", () => {
   // The gate's base window is one full poll interval (tokopayReconcile.ts).
   const baseMs = config.POLL_INTERVAL_SECONDS * 1000;

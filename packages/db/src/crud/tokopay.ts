@@ -135,6 +135,22 @@ export function listPendingTokopayOrders(db: Db, now: Date, limit?: number) {
   });
 }
 
+/** One order, only if it is a still-payable PENDING_PAYMENT TokoPay order (the
+ *  same filter as `listPendingTokopayOrders`): what a buyer's "Refresh status"
+ *  tap re-checks, instead of a whole poll cycle over every order. */
+export function getPendingTokopayOrder(db: Db, orderId: number, now: Date) {
+  return db.order.findFirst({
+    where: {
+      id: orderId,
+      OR: [{ walletCreditState: null }, { walletCreditState: { not: "NEEDS_REVIEW" } }],
+      status: OrderStatus.PENDING_PAYMENT,
+      paymentMethod: PaymentMethod.TOKOPAY,
+      expiresAt: { gt: now },
+    },
+    include: { user: true },
+  });
+}
+
 /** How long after it was created (a payment window is minutes, so this is
  *  close to "after being flagged") an UNDERPAID TokoPay product order is still
  *  re-checked for recovery. Short on purpose: a glitch that flagged a correctly

@@ -7,7 +7,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
  * The "🔄 Refresh Status" button answers the buyer's tap immediately and then
  * kicks its rail's poller off the handler's own promise chain, so the toast
  * never waits on a gateway round trip. That detached promise is what these
- * tests are about, so the rail's `pollOnce` is replaced wholesale with a stub a
+ * tests are about, so the rail's `reconcileOneOrder` (what a Refresh tap runs) is replaced wholesale with a stub a
  * test can make reject on demand — which is what a gateway timeout, an HTTP
  * error, an unparseable response or an unreadable database all look like from
  * the handler's side.
@@ -19,7 +19,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
  */
 vi.mock("../src/payments/tokopayReconcile", async (orig) => ({
   ...(await orig<typeof import("../src/payments/tokopayReconcile")>()),
-  pollOnce: vi.fn().mockResolvedValue(undefined),
+  reconcileOneOrder: vi.fn().mockResolvedValue(undefined),
 }));
 
 import { prisma, createOrderDirect, finalizeOrderPayment } from "@app/db";
@@ -27,7 +27,7 @@ import { OrderCurrency, PaymentMethod } from "@app/core/enums";
 import { logger } from "@app/core/logger";
 import { buildSampleData, resetDb, type SampleData } from "../../../tests/helpers/sampleData";
 import { makeCtx } from "./helpers/ctx";
-import { pollOnce as tokopayPollOnce } from "../src/payments/tokopayReconcile";
+import { reconcileOneOrder as tokopayPollOnce } from "../src/payments/tokopayReconcile";
 import * as checkout from "../src/handlers/checkout";
 import type { SessionData } from "../src/context";
 

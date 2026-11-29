@@ -34,6 +34,7 @@ import {
   prisma,
   getTokopayCreds,
   listPendingTokopayOrders,
+  getPendingTokopayOrder,
   listUnderpaidTokopayOrdersForRecovery,
   reopenUnderpaidTokopayOrder,
   deliverPaidTokopayOrder,
@@ -344,6 +345,23 @@ const cursor = createRotatingCursor();
 // binanceInternal.ts), and cleared only by a cycle in which the gateway
 // answered at least one call and threw no rate-limit at all.
 const backoff = createBackoffGate({ baseMs: config.POLL_INTERVAL_SECONDS * 1000 });
+
+/**
+ * Re-check ONE order against the gateway — what a buyer's "Refresh status" tap
+ * runs. It used to run a whole poll cycle (every pending order, rotating
+ * window, shared cursor), which could skip the buyer's own order, multiplied
+ * the gateway calls and did nothing at all while the rate-limit backoff was
+ * armed. Honours the same backoff gate, and is a no-op for an order that is no
+ * longer a payable pending TokoPay order.
+ */
+export async function reconcileOneOrder(api: Api, orderId: number): Promise<void> {
+  const creds = await getTokopayCreds(prisma);
+  if (!creds) return;
+  if (backoff.shouldSkip()) return;
+  const order = await getPendingTokopayOrder(prisma, orderId, new Date());
+  if (!order) return;
+  await reconcileOrder(api, creds, order);
+}
 
 export async function pollOnce(api: Api, isCurrent: () => boolean = () => true): Promise<void> {
   const creds = await getTokopayCreds(prisma);

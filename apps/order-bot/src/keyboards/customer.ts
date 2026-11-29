@@ -31,6 +31,8 @@ export interface Btn {
   data?: string;
   /** When set, builds a native "copy to clipboard" button instead of a callback button. */
   copyText?: string;
+  /** When set, builds a link button that opens this URL. */
+  url?: string;
 }
 
 /**
@@ -43,9 +45,11 @@ function ik(rows: Btn[][]): InlineKeyboard {
   return InlineKeyboard.from(
     rows.map((row) =>
       row.map((b) =>
-        b.copyText !== undefined
-          ? InlineKeyboard.copyText(b.text, b.copyText)
-          : InlineKeyboard.text(b.text, b.data ?? cb("noop")),
+        b.url !== undefined
+          ? InlineKeyboard.url(b.text, b.url)
+          : b.copyText !== undefined
+            ? InlineKeyboard.copyText(b.text, b.copyText)
+            : InlineKeyboard.text(b.text, b.data ?? cb("noop")),
       ),
     ),
   );
@@ -1064,8 +1068,9 @@ export function proofCancelKb(
 }
 
 /** QRIS payment screen: auto-confirm via webhook, so Refresh (on-demand reconcile) + Cancel + Menu (no proof). */
-export function qrisWaitingKb(orderId: number, lang: string): InlineKeyboard {
+export function qrisWaitingKb(orderId: number, lang: string, payUrl?: string | null): InlineKeyboard {
   return ik([
+    ...(payUrl ? [[{ text: coreT("checkout.open_payment_page_btn", lang), url: payUrl }]] : []),
     [{ text: coreT("checkout.refresh_status_btn", lang), data: cb("checkout", "refresh", orderId) }],
     [{ text: coreT("checkout.cancel_order", lang), data: cb("checkout", "cancel", orderId) }],
     [{ text: coreT("menu.main", lang), data: cb("menu", "main") }],

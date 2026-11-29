@@ -194,7 +194,7 @@ describe("POST /pay/tokopay/callback", () => {
 
     const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: "delivered" });
+    expect(res.json()).toEqual({ status: true, result: "delivered" });
     expect(mockCheckTransaction).toHaveBeenCalledTimes(1);
 
     const updated = await prisma.order.findUnique({ where: { id: order.id } });
@@ -216,7 +216,7 @@ describe("POST /pay/tokopay/callback", () => {
 
     const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: "processing" });
+    expect(res.json()).toEqual({ status: true, result: "processing" });
 
     expect((await prisma.order.findUnique({ where: { id: order.id } }))!.status).toBe("PROCESSING");
     expect(triggerDigiflazzDispatch).toHaveBeenCalledTimes(1);
@@ -242,7 +242,7 @@ describe("POST /pay/tokopay/callback", () => {
 
     const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: "delivered" }); // NOT "amount mismatch"
+    expect(res.json()).toEqual({ status: true, result: "delivered" }); // NOT "amount mismatch"
 
     const updated = await prisma.order.findUnique({ where: { id: order.id } });
     expect(updated!.status).toBe("DELIVERED");
@@ -256,7 +256,7 @@ describe("POST /pay/tokopay/callback", () => {
 
     const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: "amount mismatch" });
+    expect(res.json()).toEqual({ status: true, result: "amount mismatch" });
 
     const updated = await prisma.order.findUnique({ where: { id: order.id } });
     expect(updated!.status).toBe("UNDERPAID");
@@ -275,7 +275,7 @@ describe("POST /pay/tokopay/callback", () => {
 
     const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: "not confirmed live" });
+    expect(res.json()).toEqual({ status: false, result: "not confirmed live" });
 
     const updated = await prisma.order.findUnique({ where: { id: order.id } });
     expect(updated!.status).toBe("PENDING_PAYMENT"); // never delivered
@@ -290,7 +290,7 @@ describe("POST /pay/tokopay/callback", () => {
 
     const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: "amount mismatch" });
+    expect(res.json()).toEqual({ status: true, result: "amount mismatch" });
 
     const updated = await prisma.order.findUnique({ where: { id: order.id } });
     expect(updated!.status).toBe("UNDERPAID");
@@ -307,10 +307,10 @@ describe("POST /pay/tokopay/callback", () => {
     const payload = signedPayload({ refId: order.orderCode, amount: charge, trxId: "TRX-REPLAY-1" });
 
     const first = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
-    expect(first.json()).toEqual({ status: "delivered" });
+    expect(first.json()).toEqual({ status: true, result: "delivered" });
 
     const second = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
-    expect(second.json()).toEqual({ status: "already_processed" });
+    expect(second.json()).toEqual({ status: true, result: "already_processed" });
   });
 
   // The ledger's UNIQUE `trxId` is the PRIMARY idempotency gate, and it only
@@ -328,7 +328,7 @@ describe("POST /pay/tokopay/callback", () => {
     const payload = signedPayload({ refId: order.orderCode, amount: charge, trxId: "TRX-BODY-ONLY" });
 
     const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
-    expect(res.json()).toEqual({ status: "delivered" });
+    expect(res.json()).toEqual({ status: true, result: "delivered" });
 
     const ledger = await prisma.processedTokopayTx.findUnique({ where: { trxId: order.orderCode } });
     expect(ledger).not.toBeNull();
@@ -353,7 +353,7 @@ describe("POST /pay/tokopay/callback", () => {
 
     const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
 
-    expect(res.json()).toEqual({ status: "already_processed" });
+    expect(res.json()).toEqual({ status: true, result: "already_processed" });
     expect(await prisma.processedTokopayTx.count({ where: { orderId: order.id } })).toBe(1);
   });
 
@@ -361,7 +361,7 @@ describe("POST /pay/tokopay/callback", () => {
     const payload = signedPayload({ refId: "ORD-NO-SUCH-ORDER", amount: "12345", trxId: "TRX-UNMATCHED-1" });
     const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: "unmatched" });
+    expect(res.json()).toEqual({ status: true, result: "unmatched" });
     expect(mockCheckTransaction).not.toHaveBeenCalled();
 
     const ledger = await prisma.processedTokopayTx.findUnique({ where: { trxId: "TRX-UNMATCHED-1" } });
@@ -385,7 +385,7 @@ describe("POST /pay/tokopay/callback", () => {
     const payload = signedPayload({ refId: order.orderCode, amount: "50000", trxId: "TRX-WRONGMETHOD-1" });
     const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: "unmatched" });
+    expect(res.json()).toEqual({ status: true, result: "unmatched" });
     expect(mockCheckTransaction).not.toHaveBeenCalled();
 
     const updated = await prisma.order.findUnique({ where: { id: order.id } });
@@ -412,7 +412,7 @@ describe("POST /pay/tokopay/callback", () => {
     const payload = signedPayload({ refId: order.orderCode, amount: "50000", trxId: "TRX-WRONGCURR-1" });
     const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: "unmatched" });
+    expect(res.json()).toEqual({ status: true, result: "unmatched" });
     expect(mockCheckTransaction).not.toHaveBeenCalled();
 
     const updated = await prisma.order.findUnique({ where: { id: order.id } });
@@ -424,7 +424,7 @@ describe("POST /pay/tokopay/callback", () => {
     const payload = signedPayload({ refId: order.orderCode, amount: "50000", trxId: "TRX-PENDING-1", status: "pending" });
     const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: "ignored" });
+    expect(res.json()).toEqual({ status: true, result: "ignored" });
     expect(mockCheckTransaction).not.toHaveBeenCalled();
 
     const updated = await prisma.order.findUnique({ where: { id: order.id } });
@@ -440,7 +440,7 @@ describe("POST /pay/tokopay/callback", () => {
 
     const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: "status check failed" });
+    expect(res.json()).toEqual({ status: false, result: "status check failed" });
 
     const updated = await prisma.order.findUnique({ where: { id: order.id } });
     expect(updated!.status).toBe("PENDING_PAYMENT");
@@ -469,7 +469,7 @@ describe("POST /pay/tokopay/callback", () => {
 
     const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: "stale" });
+    expect(res.json()).toEqual({ status: true, result: "stale" });
 
     const rows = await prisma.notificationOutbox.findMany({
       where: { event: "ADMIN_STALE_PAYMENT", orderId: order.id },
@@ -495,7 +495,7 @@ describe("POST /pay/tokopay/callback", () => {
 
     const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: "unverified" });
+    expect(res.json()).toEqual({ status: true, result: "unverified" });
 
     const updated = await prisma.order.findUnique({ where: { id: order.id } });
     expect(updated!.status).toBe("PENDING_PAYMENT"); // never delivered
@@ -513,7 +513,7 @@ describe("POST /pay/tokopay/callback", () => {
 
     // A retried callback with the same unverified status alerts nobody again.
     const again = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
-    expect(again.json()).toEqual({ status: "unverified" });
+    expect(again.json()).toEqual({ status: true, result: "unverified" });
     const alertsAfter = await prisma.notificationOutbox.count({ where: { event: "ADMIN_UNCONFIRMABLE_PAYMENT", orderId: order.id } });
     expect(alertsAfter).toBe(alerts.length);
 
@@ -521,7 +521,7 @@ describe("POST /pay/tokopay/callback", () => {
     // the order is delivered normally.
     mockCheckTransaction.mockResolvedValue({ paid: true, amount: new Decimal(charge), trxId: "TRX-TPUNV-1", unverified: false });
     const later = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
-    expect(later.json()).toEqual({ status: "delivered" });
+    expect(later.json()).toEqual({ status: true, result: "delivered" });
     const reclaimed = await prisma.processedTokopayTx.findUnique({ where: { trxId: "TRX-TPUNV-1" } });
     expect(reclaimed!.outcome).toBe("matched");
   });
@@ -538,7 +538,7 @@ describe("POST /pay/tokopay/callback", () => {
 
       const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
       expect(res.statusCode).toBe(200);
-      expect(["delivered", "processing"]).toContain(res.json().status);
+      expect(["delivered", "processing"]).toContain(res.json().result);
 
       const updated = await prisma.order.findUnique({ where: { id: order.id } });
       expect(updated!.status).not.toBe("UNDERPAID");
@@ -554,7 +554,7 @@ describe("POST /pay/tokopay/callback", () => {
 
       const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
       expect(res.statusCode).toBe(200);
-      expect(res.json()).toEqual({ status: "amount mismatch" });
+      expect(res.json()).toEqual({ status: true, result: "amount mismatch" });
 
       const updated = await prisma.order.findUnique({ where: { id: order.id } });
       expect(updated!.status).toBe("UNDERPAID");
@@ -572,7 +572,7 @@ describe("POST /pay/tokopay/callback", () => {
 
       const res = await app.inject({ method: "POST", url: "/pay/tokopay/callback", payload });
       expect(res.statusCode).toBe(200);
-      expect(res.json()).toEqual({ status: "delivered" });
+      expect(res.json()).toEqual({ status: true, result: "delivered" });
 
       const updated = await prisma.order.findUnique({ where: { id: order.id } });
       expect(updated!.status).toBe("DELIVERED");

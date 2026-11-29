@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { verifyCallback, checkTransaction, createTransaction, RateLimitedError } from "./tokopay";
+import { verifyCallback, checkTransaction, createTransaction, checkMerchantBalance, RateLimitedError } from "./tokopay";
 
 const CREDS = { merchantId: "MERCH", secret: "s3cr3t" };
 const FULL_CREDS = { merchantId: "MERCH", secret: "s3cr3t", channel: "QRIS" };
@@ -367,5 +367,70 @@ describe("createTransaction", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const init = fetchMock.mock.calls[0]![1] as RequestInit | undefined;
     expect(init?.signal).toBeInstanceOf(AbortSignal);
+  });
+});
+
+describe("checkTransaction uses the documented status endpoint", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("calls GET /v1/check-order with merchant_id, secret and ref_id only", async () => {
+    stubFetchJson({ status: "Success", data: { status: "Success", trx_id: "TP9", jumlah_bayar: 20025, nominal: 20000 } });
+    const r = await checkTransaction(FULL_CREDS, { refId: "ORD-CO" });
+    expect(r.paid).toBe(true);
+    expect(r.amount.toFixed(0)).toBe("20025");
+    const url = new URL(String((fetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0][0]));
+    expect(url.pathname).toBe("/v1/check-order");
+    expect([...url.searchParams.keys()].sort()).toEqual(["merchant_id", "ref_id", "secret"]);
+    expect(url.searchParams.get("ref_id")).toBe("ORD-CO");
+  });
+
+  it("reads 'Proses Callback' as not yet paid (TokoPay's documented success states are Success and Completed)", async () => {
+    stubFetchJson({ data: { status: "Proses Callback", trx_id: "TP9", jumlah_bayar: 20025 } });
+    expect((await checkTransaction(FULL_CREDS, { refId: "ORD-PC" })).paid).toBe(false);
+  });
+
+  it("rejects a response with no data object and quotes the gateway's own message", async () => {
+    stubFetchJson({ status: false, message: "Unauthorized" });
+    await expect(checkTransaction(FULL_CREDS, { refId: "ORD-NA" })).rejects.toThrow("TokoPay status rejected: Unauthorized");
+  });
+});
+
+describe("verifyCallback amount", () => {
+  it("reads the buyer-paid amount from the nested data.total_dibayar the callback actually sends", () => {
+    const refId = "ORD-NEST";
+    const cb = verifyCallback(
+      { reff_id: refId, signature: makeSignature(refId), status: "Success", data: { total_dibayar: 20025, total_diterima: 20000 } },
+      CREDS,
+    );
+    expect(cb?.amount.toFixed(0)).toBe("20025");
+  });
+});
+
+describe("checkMerchantBalance", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("signs with md5(merchant:secret), never sends the raw secret, and reports the store on success", async () => {
+    stubFetchJson({ status: 1, rc: 200, message: "", data: { nama_toko: "Trustance", saldo_tersedia: 9358 } });
+    const result = await checkMerchantBalance(CREDS);
+    expect(result).toEqual({ ok: true, storeName: "Trustance" });
+    const url = String((fetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0][0]);
+    expect(url).toContain("/v1/merchant/balance?");
+    expect(url).toContain(`signature=${createHash("md5").update("MERCH:s3cr3t").digest("hex")}`);
+    expect(url).not.toContain("s3cr3t");
+  });
+
+  it("reports an 'Unauthorized' body as unauthorized, not as a working connection", async () => {
+    stubFetchJson({ status: 0, rc: 401, error_msg: "Unauthorized" });
+    expect(await checkMerchantBalance(CREDS)).toEqual({ ok: false, reason: "unauthorized", message: "Unauthorized" });
+  });
+
+  it("reports HTTP 401 as unauthorized rather than unreachable", async () => {
+    stubFetchJson({}, { ok: false, status: 401 });
+    expect(await checkMerchantBalance(CREDS)).toMatchObject({ ok: false, reason: "unauthorized" });
+  });
+
+  it("still throws on a server error", async () => {
+    stubFetchJson({}, { ok: false, status: 502 });
+    await expect(checkMerchantBalance(CREDS)).rejects.toThrow("TokoPay balance HTTP 502");
   });
 });

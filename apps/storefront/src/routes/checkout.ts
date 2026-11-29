@@ -60,6 +60,7 @@ import {
   findUnderpaidReceived,
   countUserPendingOrders,
   deliverPaidTokopayOrder,
+  reopenUnderpaidTokopayOrder,
   recordUnmatchedTokopayTx,
   getSetting,
   getTokopayCreds,
@@ -1293,6 +1294,16 @@ const checkoutRoutes: FastifyPluginAsync = async (app) => {
     // security audit 2026-06-23).
     if (webhookRateLimited("tokopay", clientIp(req))) return reply.code(429).send({ status: "rate limited" });
 
+    // TokoPay's callback docs require the merchant to answer `{ "status": true }`
+    // once it has handled the callback; any other answer makes TokoPay retry
+    // (3 attempts, 2 minutes apart). `ack(result)` therefore answers true for
+    // every outcome that is settled or handed to an admin, and
+    // `ack(result, { retry: true })` answers false only where a later attempt
+    // can still succeed (the live status has not caught up yet). `result`
+    // carries the specific outcome for logs and tests. Every delivery path is
+    // idempotent (UNIQUE ledger key), so a retry never double-delivers.
+    const ack = (result: string, opts?: { retry?: boolean }) => reply.send({ status: !opts?.retry, result });
+
     const creds = await getTokopayCreds(prisma);
     if (!creds) return reply.code(403).send({ status: "disabled" });
 
@@ -1309,7 +1320,7 @@ const checkoutRoutes: FastifyPluginAsync = async (app) => {
       );
       return reply.code(403).send({ status: "bad signature" });
     }
-    if (!cb.paid) return reply.send({ status: "ignored" }); // pending/failed callbacks
+    if (!cb.paid) return ack("ignored"); // pending/failed callbacks
 
     const order = await getOrderByCode(prisma, cb.refId);
     // paymentMethod implies currency (finalizeOrderPayment always stamps them
@@ -1322,7 +1333,7 @@ const checkoutRoutes: FastifyPluginAsync = async (app) => {
       logger.warn(
         `A signed TokoPay callback reported a payment of ${cb.amount.toString()} against reference "${cb.refId}", but no TokoPay rupiah order of that code exists — recorded as an unmatched transaction and left for manual review rather than delivered, because there is no order to deliver. Real money may have arrived with nobody credited for it, so somebody should find out whose payment this was.`,
       );
-      return reply.send({ status: "unmatched" });
+      return ack("unmatched");
     }
 
     const expectedCharge = expectedTokopayCharge(order);
@@ -1331,7 +1342,7 @@ const checkoutRoutes: FastifyPluginAsync = async (app) => {
       live = await checkTransaction(creds, { refId: cb.refId, amountIdr: order.totalAmount });
     } catch (err) {
       logger.error({ err }, `Failed to check TokoPay's live transaction status for order ${order.orderCode} — the callback will be ignored until a retry confirms payment`);
-      return reply.send({ status: "status check failed" });
+      return ack("status check failed", { retry: true });
     }
     if (live.unverified) {
       // TokoPay says PAID but gave no amount: never deliver on it, but money may
@@ -1352,13 +1363,13 @@ const checkoutRoutes: FastifyPluginAsync = async (app) => {
       logger.warn(
         `TokoPay's live status reports order ${order.orderCode} as paid but carries no fee-inclusive amount, so the payment could not be verified — nothing was delivered; it is parked in the unmatched queue and the admins were alerted to check it in the TokoPay dashboard`,
       );
-      return reply.send({ status: "unverified" });
+      return ack("unverified");
     }
     if (!live.paid) {
       logger.warn(
         `TokoPay callback claimed paid but live status check disagrees for ${order.orderCode} — trusting the live check over the callback body, so this delivery is skipped for now; the reconcile poller will retry and deliver once TokoPay's own status catches up`,
       );
-      return reply.send({ status: "not confirmed live" });
+      return ack("not confirmed live", { retry: true });
     }
     // The idempotency-ledger key for this payment, derived by the one shared
     // rule the TokoPay reconcile poller also uses (`gatewayLedgerTrxId`,
@@ -1375,9 +1386,17 @@ const checkoutRoutes: FastifyPluginAsync = async (app) => {
       );
       await recordUnmatchedTokopayTx(prisma, { trxId: ledgerTrxId, amount: live.amount, suggestedOrderId: order.id });
       await markOrderUnderpaid(prisma, { orderId: order.id, gateway: "TokoPay", receivedAmount: live.amount, expectedAmount: expectedCharge });
-      return reply.send({ status: "amount mismatch" });
+      return ack("amount mismatch");
     }
 
+    // An order flagged UNDERPAID earlier whose live status now shows the full
+    // charge paid: reopen it and settle it through the normal path below.
+    if (order.status === OrderStatus.UNDERPAID) {
+      if (!(await reopenUnderpaidTokopayOrder(prisma, { orderId: order.id, paidAmount: live.amount }))) {
+        return ack("underpaid unchanged");
+      }
+      logger.info(`Order ${order.orderCode} had been flagged underpaid, but TokoPay now reports ${live.amount.toString()} paid, which covers the expected ${expectedCharge.toString()} — the order was reopened and is being delivered`);
+    }
     try {
       const r = await deliverPaidTokopayOrder(prisma, {
         orderId: order.id,
@@ -1400,12 +1419,12 @@ const checkoutRoutes: FastifyPluginAsync = async (app) => {
           trxId: ledgerTrxId,
         });
       }
-      return reply.send({ status: r.status });
+      return ack(r.status);
     } catch (err) {
       logger.error({ err }, `Failed to deliver paid TokoPay order ${order.orderCode} — flagging the ledger row delivery_failed for an admin to resolve from the orders panel`);
       // 200 so TokoPay stops retrying — the ledger row is flagged delivery_failed
       // and an admin resolves it from the orders panel.
-      return reply.send({ status: "delivery failed" });
+      return ack("delivery failed");
     }
   });
 

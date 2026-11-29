@@ -14,11 +14,11 @@
  * row's status as the idempotency gate, so the buyer is never double-delivered.
  *
  * ── READ-ONLY ──────────────────────────────────────────────────────────────
- * The only gateway call is `checkTransaction` (GET /v1/order, idempotent on
- * ref_id). It never creates or mutates anything on TokoPay's side.
+ * The only gateway call is `checkTransaction` (GET /v1/check-order). It never creates or mutates anything on TokoPay's side.
  */
 import type { Api } from "grammy";
 import { config } from "@app/core/config";
+import { OrderStatus } from "@app/core/enums";
 import { adminIds } from "@app/core/runtime";
 import { logger } from "@app/core/logger";
 import { nudgeOutboxDispatcher } from "@app/core/nudge";
@@ -35,6 +35,8 @@ import {
   getTokopayCreds,
   listPendingTokopayOrders,
   getPendingTokopayOrder,
+  listUnderpaidTokopayOrdersForRecovery,
+  reopenUnderpaidTokopayOrder,
   deliverPaidTokopayOrder,
   markOrderUnderpaid,
   recordPollHealth,
@@ -48,7 +50,9 @@ import { createBackoffGate } from "./pollBackoff";
 import { createPollLoop } from "./pollLoop";
 import { createRotatingCursor } from "./rotatingCursor";
 
-type PendingOrder = Awaited<ReturnType<typeof listPendingTokopayOrders>>[number];
+type PendingOrder =
+  | Awaited<ReturnType<typeof listPendingTokopayOrders>>[number]
+  | Awaited<ReturnType<typeof listUnderpaidTokopayOrdersForRecovery>>[number];
 
 /** What `editBubbleAndClear` needs off a settled order to hand to
  * `flipSettledOrderBubble` (jobs/index.ts) — the anchor to edit, the row it
@@ -249,6 +253,15 @@ export async function reconcileOrder(api: Api, creds: Awaited<ReturnType<typeof 
     return "ok";
   }
 
+  // An order flagged UNDERPAID earlier whose live status now shows the full
+  // charge paid (the flag came from a glitch, not a real shortfall): reopen it
+  // so the delivery below settles it normally. A genuine shortfall never gets
+  // here, because the amount check above already returned for it.
+  if (order.status === OrderStatus.UNDERPAID) {
+    if (!(await reopenUnderpaidTokopayOrder(prisma, { orderId: order.id, paidAmount: status.amount }))) return "ok";
+    logger.info(`Order ${order.orderCode} had been flagged underpaid, but TokoPay now reports ${status.amount} paid, which covers the expected ${expectedCharge} — the order was reopened and is being delivered`);
+  }
+
   try {
     const r = await deliverPaidTokopayOrder(prisma, {
       orderId: order.id,
@@ -355,7 +368,13 @@ export async function pollOnce(api: Api, isCurrent: () => boolean = () => true):
   if (!creds) return; // rail genuinely off — no heartbeat; its watchdog is gated on credentials too
   if (backoff.shouldSkip()) return;
 
-  const allPending = await listPendingTokopayOrders(prisma, new Date());
+  const now = new Date();
+  // Orders flagged UNDERPAID in the last couple of hours ride along: a status
+  // that later shows the full charge paid reopens and delivers them.
+  const allPending = [
+    ...(await listPendingTokopayOrders(prisma, now)),
+    ...(await listUnderpaidTokopayOrdersForRecovery(prisma, now, 10)),
+  ];
   if (!allPending.length) {
     // An empty pending list is a successful cycle, not a skipped one — a
     // healthy shop that's simply quiet must still advance the heartbeat, or

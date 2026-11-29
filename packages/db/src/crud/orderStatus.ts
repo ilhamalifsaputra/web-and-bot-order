@@ -101,6 +101,10 @@ export const LEGAL_TRANSITIONS: Record<string, readonly string[]> = {
     OrderStatus.PENDING_VERIFICATION,
     OrderStatus.REFUNDED,
     OrderStatus.CANCELLED,
+    // Only `reopenUnderpaidTokopayOrder` (tokopay.ts) takes this edge: a TokoPay
+    // order flagged UNDERPAID whose live status later shows the full charge
+    // paid goes back to PENDING_PAYMENT so the normal delivery path settles it.
+    OrderStatus.PENDING_PAYMENT,
   ],
   // A delivered order is otherwise terminal, but it can still be refunded:
   // the buyer got the goods and the money is then given back (a dead account,

@@ -89,6 +89,7 @@ import {
   ownsTransactionMessageAt,
 } from "@app/db";
 import { createTransaction } from "@app/core/payments/tokopay";
+import { estimateQrisFee } from "@app/core/payments/tokopayCharge";
 import { qrisCaptionAmounts } from "../util/qrisCaption";
 import { createTransaction as createPaydisiniTransaction } from "@app/core/payments/paydisini";
 import { createInvoice as createNowpaymentsInvoice } from "@app/core/payments/nowpayments";
@@ -1128,7 +1129,7 @@ export async function showOrderConfirmation(
   const prices = ctxPriceFormatter(ctx, rate);
   await smartEdit(
     ctx,
-    priceChangedLine(ctx, r, prices, opts) + confirmOrderText(ctx, r, quantity, closingLineFor(ctx, r, rails), prices),
+    priceChangedLine(ctx, r, prices, opts) + confirmOrderText(ctx, r, quantity, closingLineFor(ctx, r, rails), prices, qrisFeeFor(r, rails)),
     ckb.orderConfirmKb(
       productId,
       quantity,
@@ -1162,6 +1163,17 @@ function closingLineFor(ctx: MyContext, r: ConfirmRender, rails: OfferableRails)
 }
 
 /**
+ * TokoPay adds its own admin fee on top of the order total, so when QRIS is
+ * offered the confirmation shows an ESTIMATED fee and grand total before the QR
+ * exists. Display only: the QR caption shows TokoPay's exact amount and is what
+ * payment is matched against. Null when no QRIS line should be shown.
+ */
+function qrisFeeFor(r: ConfirmRender, rails: OfferableRails): Decimal | null {
+  if (!rails.tokopay || r.fullyCovered || !r.subtotal.greaterThan(0)) return null;
+  return estimateQrisFee(r.subtotal);
+}
+
+/**
  * The "Confirm Order" summary body shared by every render of it. Unit price
  * and total are canonical IDR, shown in the buyer's display currency (one
  * conversion here); the wallet line stays in the wallet's own currency.
@@ -1172,18 +1184,26 @@ function confirmOrderText(
   quantity: number,
   closingLine: string,
   prices: UserPriceFormatter,
+  qrisFee: Decimal | null = null,
 ): string {
-  return (
-    t(ctx, "checkout.confirm_order", {
-      product: esc(r.productName),
-      qty: quantity,
-      unit_price: r.unitPriceText,
-      voucher_line: r.voucherLine,
-      wallet_line: r.walletLine,
-      total: prices.price(r.subtotal),
-      closing_line: closingLine,
-    }) + prices.rateNotice(ctx.session.lang)
-  );
+  const common = {
+    product: esc(r.productName),
+    qty: quantity,
+    voucher_line: r.voucherLine,
+    wallet_line: r.walletLine,
+    total: prices.price(r.subtotal),
+    closing_line: closingLine,
+  };
+  const body =
+    qrisFee === null
+      ? t(ctx, "checkout.confirm_order", { ...common, unit_price: r.unitPriceText })
+      : t(ctx, "checkout.confirm_order_qris", {
+          ...common,
+          unit_price: quantity > 1 ? `${r.unitPriceText} × ${quantity}` : r.unitPriceText,
+          fee: prices.price(qrisFee),
+          grand_total: prices.price(r.subtotal.plus(qrisFee)),
+        });
+  return body + prices.rateNotice(ctx.session.lang);
 }
 
 /**
@@ -1212,7 +1232,8 @@ export async function renderOrderConfirmation(
     ctx.session.scratch.checkoutIntentId = randomUUID();
   }
   const rails = await offerableRails(r.subtotal, rate);
-  const body = confirmOrderText(ctx, r, quantity, closingLineFor(ctx, r, rails), ctxPriceFormatter(ctx, rate));
+  const prices = ctxPriceFormatter(ctx, rate);
+  const body = confirmOrderText(ctx, r, quantity, closingLineFor(ctx, r, rails), prices, qrisFeeFor(r, rails));
   const notice = opts?.notice;
   // On a photo anchor the whole screen is a caption (MAX_CAPTION_LEN). The
   // summary itself never gives way; the notice shrinks to its short form, and

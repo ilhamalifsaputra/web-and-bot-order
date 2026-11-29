@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { verifyCallback, checkTransaction, createTransaction, RateLimitedError } from "./tokopay";
+import { verifyCallback, checkTransaction, createTransaction, checkMerchantBalance, RateLimitedError } from "./tokopay";
 
 const CREDS = { merchantId: "MERCH", secret: "s3cr3t" };
 const FULL_CREDS = { merchantId: "MERCH", secret: "s3cr3t", channel: "QRIS" };
@@ -403,5 +403,34 @@ describe("verifyCallback amount", () => {
       CREDS,
     );
     expect(cb?.amount.toFixed(0)).toBe("20025");
+  });
+});
+
+describe("checkMerchantBalance", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("signs with md5(merchant:secret), never sends the raw secret, and reports the store on success", async () => {
+    stubFetchJson({ status: 1, rc: 200, message: "", data: { nama_toko: "Trustance", saldo_tersedia: 9358 } });
+    const result = await checkMerchantBalance(CREDS);
+    expect(result).toEqual({ ok: true, storeName: "Trustance" });
+    const url = String((fetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0][0]);
+    expect(url).toContain("/v1/merchant/balance?");
+    expect(url).toContain(`signature=${createHash("md5").update("MERCH:s3cr3t").digest("hex")}`);
+    expect(url).not.toContain("s3cr3t");
+  });
+
+  it("reports an 'Unauthorized' body as unauthorized, not as a working connection", async () => {
+    stubFetchJson({ status: 0, rc: 401, error_msg: "Unauthorized" });
+    expect(await checkMerchantBalance(CREDS)).toEqual({ ok: false, reason: "unauthorized", message: "Unauthorized" });
+  });
+
+  it("reports HTTP 401 as unauthorized rather than unreachable", async () => {
+    stubFetchJson({}, { ok: false, status: 401 });
+    expect(await checkMerchantBalance(CREDS)).toMatchObject({ ok: false, reason: "unauthorized" });
+  });
+
+  it("still throws on a server error", async () => {
+    stubFetchJson({}, { ok: false, status: 502 });
+    await expect(checkMerchantBalance(CREDS)).rejects.toThrow("TokoPay balance HTTP 502");
   });
 });

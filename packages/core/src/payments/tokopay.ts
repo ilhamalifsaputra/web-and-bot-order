@@ -308,3 +308,52 @@ function constantTimeEqual(a: string, b: string): boolean {
   if (ab.length !== bb.length) return false;
   return timingSafeEqual(ab, bb);
 }
+
+export type TokopayBalanceResult =
+  | { ok: true; storeName: string | null }
+  | { ok: false; reason: "unauthorized" | "rejected"; message: string };
+
+/**
+ * Authenticated, read-only account lookup — `GET /v1/merchant/balance` with
+ * `signature = md5("merchantId:secret")` (TokoPay docs, "Informasi Akun
+ * [GET]"). Used by the Settings "Test Connection" button: unlike
+ * `checkTransaction`, it creates nothing on TokoPay's side, and a success
+ * (`status: 1` / `rc: 200`) proves the merchant ID, secret AND this server's
+ * IP (TokoPay's dashboard IP whitelist) are all accepted. TokoPay answers
+ * "Unauthorized" when any of those three is wrong.
+ *
+ * Network/HTTP failures still throw (from `fetchTokopayJson`), with the same
+ * credential-free messages as every other call in this client.
+ */
+export async function checkMerchantBalance(
+  creds: Pick<TokopayCreds, "merchantId" | "secret">,
+): Promise<TokopayBalanceResult> {
+  const signature = createHash("md5").update(`${creds.merchantId}:${creds.secret}`).digest("hex");
+  const params = new URLSearchParams({ merchant: creds.merchantId, signature });
+  let body: Record<string, unknown>;
+  try {
+    body = await fetchTokopayJson(
+      `${API_BASE}/v1/merchant/balance?${params.toString()}`,
+      "TokoPay balance",
+      HTTP_TIMEOUT_MS.gatewayWrite, // a human admin is waiting synchronously on the Settings page
+    );
+  } catch (err) {
+    // TokoPay may answer a bad credential/IP with HTTP 401/403 instead of a
+    // 200 + error body — report that as "unauthorized", not "unreachable".
+    if (err instanceof Error && /HTTP (401|403)$/.test(err.message)) {
+      return { ok: false, reason: "unauthorized", message: "Unauthorized" };
+    }
+    throw err;
+  }
+  const status = body.status;
+  const rc = body.rc;
+  const ok =
+    status === 1 || status === "1" || String(status ?? "").toLowerCase() === "success" || rc === 200 || rc === "200";
+  const data = (body.data ?? null) as Record<string, unknown> | null;
+  if (ok && data) {
+    return { ok: true, storeName: typeof data.nama_toko === "string" && data.nama_toko ? data.nama_toko : null };
+  }
+  const message = String(body.error_msg ?? body.message ?? body.status ?? "unknown").trim() || "unknown";
+  const unauthorized = /unauthori[sz]ed|whitelist|signature|invalid merchant|forbidden/i.test(message);
+  return { ok: false, reason: unauthorized ? "unauthorized" : "rejected", message };
+}

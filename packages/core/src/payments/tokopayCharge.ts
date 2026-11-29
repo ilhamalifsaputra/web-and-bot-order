@@ -58,3 +58,26 @@ export function expectedTokopayCharge(order: {
 }): Decimal {
   return new Decimal(order.gatewayChargeAmount ?? order.totalAmount);
 }
+
+/** TokoPay's published QRIS tariff, announced 2026-11-11 (dash.tokopay.id/news/52):
+ *  below Rp100.000 the admin fee is 0% + Rp25; from Rp100.000 up it is Rp100 + 0,7%.
+ *  Does not apply to QRIS REALTIME, which this shop does not use. */
+export const QRIS_ESTIMATE_THRESHOLD = new Decimal(100000);
+export const QRIS_ESTIMATE_LOW_FLAT = new Decimal(25);
+export const QRIS_ESTIMATE_FLAT = new Decimal(100);
+export const QRIS_ESTIMATE_PERCENT = new Decimal("0.007");
+
+/**
+ * DISPLAY-ONLY estimate of TokoPay's QRIS admin fee, for the bot's preview
+ * before a QR exists, so the buyer is not surprised when the QR asks for more
+ * than the order total. NEVER use it to match, accept or reject a payment:
+ * every paid-amount check reads the figure TokoPay itself returned
+ * (`expectedTokopayCharge`), because TokoPay changes its tariff without
+ * notice and this estimate can then be wrong.
+ */
+export function estimateQrisFee(totalAmount: Decimal.Value): Decimal {
+  const total = new Decimal(new Decimal(totalAmount).toFixed(0));
+  if (total.lessThanOrEqualTo(0)) return new Decimal(0);
+  if (total.lessThan(QRIS_ESTIMATE_THRESHOLD)) return QRIS_ESTIMATE_LOW_FLAT;
+  return QRIS_ESTIMATE_FLAT.plus(total.times(QRIS_ESTIMATE_PERCENT)).toDecimalPlaces(0, Decimal.ROUND_HALF_UP);
+}

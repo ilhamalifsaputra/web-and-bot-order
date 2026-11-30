@@ -378,7 +378,7 @@ describe("checkTransaction uses the documented status endpoint", () => {
     const r = await checkTransaction(FULL_CREDS, { refId: "ORD-CO" });
     expect(r.paid).toBe(true);
     expect(r.amount.toFixed(0)).toBe("20025");
-    const url = new URL(String((fetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0][0]));
+    const url = new URL(String((fetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]));
     expect(url.pathname).toBe("/v1/check-order");
     expect([...url.searchParams.keys()].sort()).toEqual(["merchant_id", "ref_id", "secret"]);
     expect(url.searchParams.get("ref_id")).toBe("ORD-CO");
@@ -413,7 +413,7 @@ describe("checkMerchantBalance", () => {
     stubFetchJson({ status: 1, rc: 200, message: "", data: { nama_toko: "Trustance", saldo_tersedia: 9358 } });
     const result = await checkMerchantBalance(CREDS);
     expect(result).toEqual({ ok: true, storeName: "Trustance" });
-    const url = String((fetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0][0]);
+    const url = String((fetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]);
     expect(url).toContain("/v1/merchant/balance?");
     expect(url).toContain(`signature=${createHash("md5").update("MERCH:s3cr3t").digest("hex")}`);
     expect(url).not.toContain("s3cr3t");
